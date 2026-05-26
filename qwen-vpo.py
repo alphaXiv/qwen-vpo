@@ -125,7 +125,7 @@ model = FastLanguageModel.get_peft_model(
 # ---------------------------------------------------------------------------
 RUN_SFT = os.environ.get("RUN_SFT", "1") == "1"
 SFT_DATA = os.environ.get(
-    "SFT_DATA", "hf://datasets/<your-hf-username>/vpo-toolrl-sft/train.parquet"
+    "SFT_DATA", "hf://datasets/alphaXiv/vpo-toolrl-sft/train.parquet"
 )
 
 if RUN_SFT:
