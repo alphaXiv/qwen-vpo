@@ -71,13 +71,15 @@ REWARD_DIM = 4
 from unsloth import FastLanguageModel
 
 import re
+import gc
 import json
 from collections import Counter
 
+import torch
 import numpy as np
 import pandas as pd
 from datasets import Dataset
-from trl import GRPOConfig, GRPOTrainer
+from trl import GRPOConfig, GRPOTrainer, SFTTrainer, SFTConfig
 from vllm import SamplingParams
 from safetensors import safe_open
 
@@ -110,6 +112,60 @@ model = FastLanguageModel.get_peft_model(
     use_gradient_checkpointing="unsloth",
     random_state=3407,
 )
+
+
+# ---------------------------------------------------------------------------
+# SFT warmup: teach the multi-answer <NEXT_ANSWER> chain format BEFORE GRPO.
+# Without this, Qwen3-1.7B never emits the delimiter, every rollout parses to a
+# single candidate, and VPO degenerates to scalar GRPO. The warmup data was
+# built by gen_sft_data.py (gold-anchored, LLM-diversified, reward-validated)
+# and lives as a parquet whose `prompt` already carries the multi-answer
+# instruction and whose `completion` is the <NEXT_ANSWER>-joined chain.
+# Mirrors the SFT-then-GRPO structure of qwen-maxrl.py.
+# ---------------------------------------------------------------------------
+RUN_SFT = os.environ.get("RUN_SFT", "1") == "1"
+SFT_DATA = os.environ.get(
+    "SFT_DATA", "hf://datasets/<your-hf-username>/vpo-toolrl-sft/train.parquet"
+)
+
+if RUN_SFT:
+    sft_df = pd.read_parquet(SFT_DATA).copy()
+
+    def _to_text(row):
+        msgs = list(row["prompt"]) + [
+            {"role": "assistant", "content": row["completion"]}
+        ]
+        return tokenizer.apply_chat_template(msgs, tokenize=False)
+
+    sft_df["text"] = sft_df.apply(_to_text, axis=1)
+    sft_dataset = Dataset.from_pandas(sft_df[["text"]])
+    print(f"[VPO] SFT warmup on {len(sft_dataset)} multi-answer examples from {SFT_DATA}")
+
+    sft_trainer = SFTTrainer(
+        model=model,
+        tokenizer=tokenizer,
+        train_dataset=sft_dataset,
+        args=SFTConfig(
+            dataset_text_field="text",
+            per_device_train_batch_size=int(os.environ.get("SFT_BATCH", "2")),
+            gradient_accumulation_steps=1,
+            warmup_steps=5,
+            num_train_epochs=float(os.environ.get("SFT_EPOCHS", "1")),
+            learning_rate=2e-4,
+            logging_steps=5,
+            optim="adamw_8bit",
+            weight_decay=0.001,
+            lr_scheduler_type="linear",
+            seed=3407,
+            report_to=REPORT_TO,
+            output_dir=os.path.join(ARTIFACTS_DIR, "outputs_vpo_sft"),
+        ),
+    )
+    sft_trainer.train()
+
+    del sft_df, sft_dataset, sft_trainer
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 # ---------------------------------------------------------------------------
