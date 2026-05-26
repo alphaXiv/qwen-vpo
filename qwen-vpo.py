@@ -132,10 +132,17 @@ if RUN_SFT:
     sft_df = pd.read_parquet(SFT_DATA).copy()
 
     def _to_text(row):
-        msgs = list(row["prompt"]) + [
-            {"role": "assistant", "content": row["completion"]}
-        ]
-        return tokenizer.apply_chat_template(msgs, tokenize=False)
+        # NOTE: do NOT pass the completion through apply_chat_template -- Qwen3's
+        # template reformats assistant content around </think> and DROPS
+        # everything after the first think+content block, silently truncating the
+        # multi-answer chain to a single candidate. Instead render only the prompt
+        # (with the generation prompt) and append the completion verbatim + EOS,
+        # so the full <NEXT_ANSWER> chain is preserved and matches exactly what RL
+        # asks the model to generate after the same prefix.
+        prompt_text = tokenizer.apply_chat_template(
+            list(row["prompt"]), tokenize=False, add_generation_prompt=True
+        )
+        return prompt_text + row["completion"] + tokenizer.eos_token
 
     sft_df["text"] = sft_df.apply(_to_text, axis=1)
     sft_dataset = Dataset.from_pandas(sft_df[["text"]])
@@ -353,14 +360,22 @@ def vpo_reward(prompts, completions, answer, **kwargs):
 
     scores = []
     pairwise_l1 = []  # reward-space diversity, logged only (NOT optimized)
+    n_cands = []      # candidates parsed per rollout (logged only)
+    set_minus_best_single = []  # R(S) - best single-candidate scalarized reward
     for resp, ans in zip(responses, answer):
         cands = split_candidates(resp)
+        n_cands.append(len(cands))
         vecs = np.stack([reward_vector(c, ans) for c in cands], axis=0)  # (|S|, d)
 
         # max over the set under each sampled scalarization, then average over k.
         scalarized = vecs @ weights.T          # (|S|, K)
         set_reward = scalarized.max(axis=0).mean()
         scores.append(float(set_reward))
+
+        # How much the SET beats its single best member. If this is ~0, a lone
+        # candidate already maxes the reward -> no incentive to keep >1.
+        best_single = scalarized.mean(axis=1).max()  # per-candidate mean-over-k, best
+        set_minus_best_single.append(float(set_reward - best_single))
 
         if len(vecs) > 1:
             d = 0.0
@@ -377,6 +392,8 @@ def vpo_reward(prompts, completions, answer, **kwargs):
         ex_cands = split_candidates(responses[0])
         print("*" * 20 + " VPO sample " + "*" * 20)
         print(f"# candidates parsed (first rollout): {len(ex_cands)}")
+        print(f"# candidates parsed (batch mean / max): {np.mean(n_cands):.2f} / {int(np.max(n_cands))}")
+        print(f"mean R(S) - best single candidate this batch: {np.mean(set_minus_best_single):.4f}")
         print(f"reward vectors: {[reward_vector(c, answer[0]).tolist() for c in ex_cands]}")
         print(f"set reward: {scores[0]:.4f}")
         print(f"mean reward-space diversity (pairwise L1) this batch: {np.mean(pairwise_l1):.4f}")
