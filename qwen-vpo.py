@@ -15,6 +15,7 @@
 #   "torchao>=0.16.0",
 #   "safetensors",
 #   "wandb",
+#   "matplotlib",
 # ]
 # ///
 #
@@ -460,3 +461,97 @@ output = model.fast_generate(
 )[0].outputs[0].text
 print("=" * 20 + " sample multi-answer chain " + "=" * 20)
 print(output)
+
+
+# ---------------------------------------------------------------------------
+# best@k evaluation on the held-out ToolRL test split.
+#
+# Test-time search metric (the paper's headline): for a pool of k sampled
+# candidates, take the best one under the fixed DEPLOYMENT weighting w*, and
+# report the expected value as k grows. A VPO policy that keeps diverse,
+# specialized candidates should let best@k keep climbing with k; a mode-collapsed
+# policy plateaus because extra samples are near-duplicates.
+#
+# Pool construction: EVAL_ROLLOUTS multi-answer chains per prompt, each split
+# into <= VPO_M candidates -> a pool of ~EVAL_ROLLOUTS*VPO_M candidates. Each is
+# scored with reward_vector and scalarized by w* (uniform: equal weight on the
+# 4 reward dims == mean reward). best@k uses the exact expected-max-of-a-random
+# k-subset estimator, averaged over the test prompts that have >= k candidates.
+# ---------------------------------------------------------------------------
+RUN_EVAL = os.environ.get("RUN_EVAL", "1") == "1"
+
+if RUN_EVAL:
+    import math
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    TOOLRL_TEST = os.environ.get("TOOLRL_TEST", "hf://datasets/alphaXiv/toolrl/test.parquet")
+    EVAL_ROLLOUTS = int(os.environ.get("EVAL_ROLLOUTS", "8"))
+    K_MAX = int(os.environ.get("EVAL_K_MAX", "16"))
+    W_STAR = np.full(REWARD_DIM, 1.0 / REWARD_DIM, dtype=np.float32)  # deployment scalar
+
+    test_dataset = _build_dataset(TOOLRL_TEST)
+    print(f"[VPO] best@k eval on {len(test_dataset)} test prompts "
+          f"({EVAL_ROLLOUTS} rollouts each, w*={W_STAR.tolist()})")
+
+    eval_lora = model.load_lora(LORA_DIR)
+    eval_sampling = SamplingParams(
+        temperature=1.0, top_k=50, n=EVAL_ROLLOUTS,
+        max_tokens=max_completion_length,
+    )
+    prompt_texts = [
+        tokenizer.apply_chat_template(ex["prompt"], add_generation_prompt=True, tokenize=False)
+        for ex in test_dataset
+    ]
+    gen = model.fast_generate(prompt_texts, sampling_params=eval_sampling, lora_request=eval_lora)
+
+    def expected_best_at_k(scalars_desc_sorted_asc, k):
+        """E[max of a uniformly-random size-k subset], exact. Input sorted asc."""
+        n = len(scalars_desc_sorted_asc)
+        denom = math.comb(n, k)
+        return sum(scalars_desc_sorted_asc[i] * math.comb(i, k - 1) for i in range(n)) / denom
+
+    # Per-prompt scalarized candidate pools.
+    pools = []
+    for ex, out in zip(test_dataset, gen):
+        ans = ex["answer"]
+        scalars = []
+        for o in out.outputs:
+            for cand in split_candidates(o.text):
+                scalars.append(float(reward_vector(cand, ans) @ W_STAR))
+        if scalars:
+            pools.append(sorted(scalars))
+
+    # best@k averaged over prompts with at least k candidates.
+    ks, curve = [], []
+    for k in range(1, K_MAX + 1):
+        vals = [expected_best_at_k(p, k) for p in pools if len(p) >= k]
+        if not vals:
+            break
+        ks.append(k)
+        curve.append(float(np.mean(vals)))
+
+    table = {"k": ks, "best_at_k": curve,
+             "w_star": W_STAR.tolist(), "rollouts": EVAL_ROLLOUTS,
+             "n_prompts": len(pools)}
+    json_path = os.path.join(ARTIFACTS_DIR, "vpo_best_at_k.json")
+    png_path = os.path.join(ARTIFACTS_DIR, "vpo_best_at_k.png")
+    os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+    with open(json_path, "w") as f:
+        json.dump(table, f, indent=2)
+
+    plt.figure(figsize=(6, 4))
+    plt.plot(ks, curve, marker="o")
+    plt.xlabel("k (candidate pool size)")
+    plt.ylabel("best@k  (scalarized reward under w*)")
+    plt.title("VPO best@k on ToolRL test")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(png_path, dpi=150)
+
+    print("=" * 20 + " VPO best@k (ToolRL test) " + "=" * 20)
+    for k, v in zip(ks, curve):
+        print(f"  best@{k:<2d} = {v:.4f}")
+    print(f"[VPO] saved curve -> {png_path}")
+    print(f"[VPO] saved values -> {json_path}")
